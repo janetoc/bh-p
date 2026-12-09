@@ -53,6 +53,30 @@ function sanitizeHeaders(rawHeaders, extra = {}) {
   return headers;
 }
 
+function buildForwardedHeaders(req) {
+  const clientIp =
+    req.socket?.remoteAddress || "127.0.0.1";
+  const existingXff = req.headers["x-forwarded-for"];
+  const forwardedFor = existingXff
+    ? `${existingXff}, ${clientIp}`
+    : clientIp;
+
+  const forwardedProto =
+    req.headers["x-forwarded-proto"] ||
+    (req.socket?.encrypted ? "https" : "http");
+
+  const originalHost =
+    req.headers["x-forwarded-host"] ||
+    req.headers.host ||
+    `${INTERNAL_HOST}:${INTERNAL_PORT}`;
+
+  return {
+    "x-forwarded-for": forwardedFor,
+    "x-forwarded-proto": forwardedProto,
+    "x-forwarded-host": originalHost,
+  };
+}
+
 // ==================================================
 // 1. 配置项目自带的 Shell 和系统工具
 // ==================================================
@@ -177,23 +201,10 @@ child.on("exit", (code) => {
 // ==================================================
 
 const proxyServer = http.createServer((req, res) => {
-  const clientIp =
-    req.socket?.remoteAddress || "127.0.0.1";
-  const existingXff = req.headers["x-forwarded-for"];
-  const forwardedFor = existingXff
-    ? `${existingXff}, ${clientIp}`
-    : clientIp;
-
-  const upstreamHeaders = sanitizeHeaders(req.headers, {
-    host: `${INTERNAL_HOST}:${INTERNAL_PORT}`,
-    "x-forwarded-for": forwardedFor,
-    "x-forwarded-proto":
-      req.headers["x-forwarded-proto"] || "http",
-    "x-forwarded-host":
-      req.headers["x-forwarded-host"] ||
-      req.headers.host ||
-      "",
-  });
+  const upstreamHeaders = sanitizeHeaders(
+    req.headers,
+    buildForwardedHeaders(req)
+  );
 
   const proxyReq = http.request(
     {
@@ -297,11 +308,17 @@ const proxyServer = http.createServer((req, res) => {
 });
 
 proxyServer.on("upgrade", (req, clientSocket, head) => {
-  const upgradeHeaders = {
-    ...req.headers,
-    host: `${INTERNAL_HOST}:${INTERNAL_PORT}`,
-  };
-  delete upgradeHeaders["proxy-connection"];
+  const upgradeHeaders = {};
+  for (const [k, v] of Object.entries(req.headers || {})) {
+    if (v === undefined) continue;
+    if (k.toLowerCase() === "proxy-connection") continue;
+    upgradeHeaders[k] = v;
+  }
+  upgradeHeaders.connection = "upgrade";
+  if (!upgradeHeaders.upgrade) {
+    upgradeHeaders.upgrade = "websocket";
+  }
+  Object.assign(upgradeHeaders, buildForwardedHeaders(req));
 
   const upstreamReq = http.request({
     hostname: INTERNAL_HOST,
@@ -311,48 +328,51 @@ proxyServer.on("upgrade", (req, clientSocket, head) => {
     headers: upgradeHeaders,
   });
 
-  upstreamReq.on("upgrade", (upstreamRes, upstreamSocket, upstreamHead) => {
-    let rawHead = `HTTP/1.1 ${upstreamRes.statusCode || 101} ${
-      upstreamRes.statusMessage || "Switching Protocols"
-    }\r\n`;
+  upstreamReq.on(
+    "upgrade",
+    (upstreamRes, upstreamSocket, upstreamHead) => {
+      let rawHead = `HTTP/1.1 ${upstreamRes.statusCode || 101} ${
+        upstreamRes.statusMessage || "Switching Protocols"
+      }\r\n`;
 
-    for (const [k, v] of Object.entries(upstreamRes.headers)) {
-      if (v === undefined) continue;
-      if (Array.isArray(v)) {
-        for (const item of v) {
-          rawHead += `${k}: ${item}\r\n`;
+      for (const [k, v] of Object.entries(upstreamRes.headers)) {
+        if (v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) {
+            rawHead += `${k}: ${item}\r\n`;
+          }
+        } else {
+          rawHead += `${k}: ${v}\r\n`;
         }
-      } else {
-        rawHead += `${k}: ${v}\r\n`;
       }
+      rawHead += "\r\n";
+
+      clientSocket.write(rawHead);
+      if (upstreamHead && upstreamHead.length > 0) {
+        clientSocket.write(upstreamHead);
+      }
+      if (head && head.length > 0) {
+        upstreamSocket.write(head);
+      }
+
+      upstreamSocket.pipe(clientSocket);
+      clientSocket.pipe(upstreamSocket);
+
+      const cleanup = () => {
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+        if (!clientSocket.destroyed) clientSocket.destroy();
+      };
+
+      upstreamSocket.on("error", cleanup);
+      clientSocket.on("error", cleanup);
+      upstreamSocket.on("close", () => {
+        if (!clientSocket.destroyed) clientSocket.end();
+      });
+      clientSocket.on("close", () => {
+        if (!upstreamSocket.destroyed) upstreamSocket.end();
+      });
     }
-    rawHead += "\r\n";
-
-    clientSocket.write(rawHead);
-    if (upstreamHead && upstreamHead.length > 0) {
-      clientSocket.write(upstreamHead);
-    }
-    if (head && head.length > 0) {
-      upstreamSocket.write(head);
-    }
-
-    upstreamSocket.pipe(clientSocket);
-    clientSocket.pipe(upstreamSocket);
-
-    const cleanup = () => {
-      if (!upstreamSocket.destroyed) upstreamSocket.destroy();
-      if (!clientSocket.destroyed) clientSocket.destroy();
-    };
-
-    upstreamSocket.on("error", cleanup);
-    clientSocket.on("error", cleanup);
-    upstreamSocket.on("close", () => {
-      if (!clientSocket.destroyed) clientSocket.end();
-    });
-    clientSocket.on("close", () => {
-      if (!upstreamSocket.destroyed) upstreamSocket.end();
-    });
-  });
+  );
 
   upstreamReq.on("response", (upstreamRes) => {
     clientSocket.write(
