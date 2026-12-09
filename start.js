@@ -3,9 +3,35 @@
 // logic (wget/tar/curl/grep) is reimplemented here with Bun/Node APIs.
 // - Serves on 0.0.0.0:${PORT} (via the binary's BH_SERVER_* env vars).
 // - Writes nothing inside the Service folder: data goes to /tmp via BH_ROOT_DIR.
+
 import { spawn } from "node:child_process";
-import { appendFile, readFile } from "node:fs/promises";
+import { appendFile, readFile, access } from "node:fs/promises";
 import path from "node:path";
+
+// ===== Prisma Compute 环境诊断 =====
+console.log("========== SYSTEM DIAGNOSTIC ==========");
+
+for (const file of [
+  "/bin/sh",
+  "/usr/bin/sh",
+  "/bin/bash",
+  "/usr/bin/bash",
+  "/usr/bin/curl",
+  "/usr/bin/env",
+]) {
+  try {
+    await access(file);
+    console.log(`EXISTS: ${file}`);
+  } catch {
+    console.log(`MISSING: ${file}`);
+  }
+}
+
+console.log("PATH:", process.env.PATH ?? "(empty)");
+console.log("=======================================");
+
+// ===== 原来的启动代码从这里继续 =====
+
 
 const PORT = Number(process.env.PORT) || 3000;
 const LOG_FILE = "/tmp/baihu-out.log";
