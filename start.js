@@ -1,4 +1,3 @@
-
 import { spawn } from "node:child_process";
 import {
   appendFile,
@@ -6,9 +5,13 @@ import {
   writeFile,
   mkdir,
 } from "node:fs/promises";
+import http from "node:http";
 import path from "node:path";
 
-const PORT = Number(process.env.PORT) || 3000;
+const PUBLIC_PORT = Number(process.env.PORT) || 3000;
+const INTERNAL_PORT =
+  Number(process.env.BAIHU_INTERNAL_PORT) || 3001;
+const INTERNAL_HOST = "127.0.0.1";
 
 const ROOT = import.meta.dirname;
 const BIN_DIR = path.join(ROOT, "bin");
@@ -20,8 +23,35 @@ const CURL_BIN = path.join(BIN_DIR, "curl");
 const LOG_FILE = "/tmp/baihu-out.log";
 const ROOT_DIR = "/tmp/baihu-root";
 
+const HOP_BY_HOP_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
+
 const sleep = (ms) =>
   new Promise((resolve) => setTimeout(resolve, ms));
+
+function sanitizeHeaders(rawHeaders, extra = {}) {
+  const headers = {};
+  for (const [key, value] of Object.entries(rawHeaders || {})) {
+    if (value === undefined) continue;
+    const lower = key.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+    headers[key] = value;
+  }
+  for (const [key, value] of Object.entries(extra)) {
+    if (value === undefined) continue;
+    headers[key] = value;
+  }
+  return headers;
+}
 
 // ==================================================
 // 1. 配置项目自带的 Shell 和系统工具
@@ -30,7 +60,9 @@ const sleep = (ms) =>
 process.env.PATH = [
   BIN_DIR,
   process.env.PATH || "",
-].filter(Boolean).join(":");
+]
+  .filter(Boolean)
+  .join(":");
 
 process.env.SHELL = SHELL_BIN;
 process.env.HOME = ROOT_DIR;
@@ -39,7 +71,8 @@ await mkdir(ROOT_DIR, { recursive: true });
 await writeFile(LOG_FILE, "");
 
 console.log("========== BAIHU ENVIRONMENT ==========");
-console.log("PORT:", PORT);
+console.log("PUBLIC_PORT:", PUBLIC_PORT);
+console.log("INTERNAL_PORT:", INTERNAL_PORT);
 console.log("PATH:", process.env.PATH);
 console.log("SHELL:", process.env.SHELL);
 console.log("CURL:", CURL_BIN);
@@ -94,37 +127,30 @@ function runProbe(command, args, label) {
 
 console.log("========== RUNTIME PREFLIGHT ==========");
 
-// 验证 BusyBox sh 和 pipefail
 await runProbe(
   SHELL_BIN,
-  [
-    "-c",
-    "set -eo pipefail; printf 'SHELL_OK\\n'",
-  ],
+  ["-c", "set -eo pipefail; printf 'SHELL_OK\\n'"],
   "SHELL TEST"
 );
 
-// 验证真正的 curl 二进制
-await runProbe(
-  CURL_BIN,
-  ["--version"],
-  "CURL TEST"
-);
+await runProbe(CURL_BIN, ["--version"], "CURL TEST");
 
 console.log("ALL PREFLIGHT CHECKS PASSED");
 console.log("=======================================");
 
 // ==================================================
-// 3. 启动 Baihu
+// 3. 启动 Baihu 后端（绑定内部端口）
 // ==================================================
 
-console.log(`Starting Baihu on port: ${PORT}`);
+console.log(
+  `Starting Baihu on ${INTERNAL_HOST}:${INTERNAL_PORT}`
+);
 
 const child = spawn(BIN, ["server"], {
   env: {
     ...process.env,
-    BH_SERVER_HOST: "0.0.0.0",
-    BH_SERVER_PORT: String(PORT),
+    BH_SERVER_HOST: INTERNAL_HOST,
+    BH_SERVER_PORT: String(INTERNAL_PORT),
     BH_ROOT_DIR: ROOT_DIR,
   },
   stdio: ["ignore", "pipe", "pipe"],
@@ -146,12 +172,235 @@ child.on("exit", (code) => {
   process.exit(code ?? 1);
 });
 
+// ==================================================
+// 4. 启动反向代理（监听公网入口端口）
+// ==================================================
+
+const proxyServer = http.createServer((req, res) => {
+  const clientIp =
+    req.socket?.remoteAddress || "127.0.0.1";
+  const existingXff = req.headers["x-forwarded-for"];
+  const forwardedFor = existingXff
+    ? `${existingXff}, ${clientIp}`
+    : clientIp;
+
+  const upstreamHeaders = sanitizeHeaders(req.headers, {
+    host: `${INTERNAL_HOST}:${INTERNAL_PORT}`,
+    "x-forwarded-for": forwardedFor,
+    "x-forwarded-proto":
+      req.headers["x-forwarded-proto"] || "http",
+    "x-forwarded-host":
+      req.headers["x-forwarded-host"] ||
+      req.headers.host ||
+      "",
+  });
+
+  const proxyReq = http.request(
+    {
+      hostname: INTERNAL_HOST,
+      port: INTERNAL_PORT,
+      path: req.url || "/",
+      method: req.method || "GET",
+      headers: upstreamHeaders,
+    },
+    (upstreamRes) => {
+      const contentType = String(
+        upstreamRes.headers["content-type"] || ""
+      ).toLowerCase();
+      const isSSE = contentType.includes("text/event-stream");
+
+      const responseHeaders = sanitizeHeaders(
+        upstreamRes.headers
+      );
+
+      if (isSSE) {
+        responseHeaders["content-type"] =
+          "text/event-stream; charset=utf-8";
+        responseHeaders["cache-control"] =
+          "no-cache, no-transform";
+        responseHeaders["x-accel-buffering"] = "no";
+        delete responseHeaders["content-length"];
+      }
+
+      res.writeHead(
+        upstreamRes.statusCode || 502,
+        responseHeaders
+      );
+
+      if (typeof res.flushHeaders === "function") {
+        res.flushHeaders();
+      }
+
+      upstreamRes.on("data", (chunk) => {
+        if (res.writableEnded || res.destroyed) return;
+        res.write(chunk);
+        if (isSSE && typeof res.flush === "function") {
+          res.flush();
+        }
+      });
+
+      upstreamRes.on("end", () => {
+        if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+      });
+
+      upstreamRes.on("error", (err) => {
+        console.error(
+          "[Proxy] Upstream response error:",
+          err.message
+        );
+        if (!res.headersSent && !res.writableEnded) {
+          res.writeHead(502, {
+            "content-type": "text/plain; charset=utf-8",
+          });
+        }
+        if (!res.writableEnded && !res.destroyed) {
+          res.end("Bad Gateway");
+        }
+      });
+
+      res.on("close", () => {
+        if (!upstreamRes.destroyed) {
+          upstreamRes.destroy();
+        }
+      });
+    }
+  );
+
+  proxyReq.on("error", (err) => {
+    console.error(
+      `[Proxy] Request error (${req.method} ${req.url}):`,
+      err.message
+    );
+    if (!res.headersSent && !res.writableEnded) {
+      res.writeHead(502, {
+        "content-type": "text/plain; charset=utf-8",
+      });
+    }
+    if (!res.writableEnded && !res.destroyed) {
+      res.end("Bad Gateway");
+    }
+  });
+
+  req.on("aborted", () => {
+    proxyReq.destroy();
+  });
+
+  res.on("close", () => {
+    if (!res.writableFinished) {
+      proxyReq.destroy();
+    }
+  });
+
+  req.pipe(proxyReq);
+});
+
+proxyServer.on("upgrade", (req, clientSocket, head) => {
+  const upgradeHeaders = {
+    ...req.headers,
+    host: `${INTERNAL_HOST}:${INTERNAL_PORT}`,
+  };
+  delete upgradeHeaders["proxy-connection"];
+
+  const upstreamReq = http.request({
+    hostname: INTERNAL_HOST,
+    port: INTERNAL_PORT,
+    path: req.url || "/",
+    method: req.method || "GET",
+    headers: upgradeHeaders,
+  });
+
+  upstreamReq.on("upgrade", (upstreamRes, upstreamSocket, upstreamHead) => {
+    let rawHead = `HTTP/1.1 ${upstreamRes.statusCode || 101} ${
+      upstreamRes.statusMessage || "Switching Protocols"
+    }\r\n`;
+
+    for (const [k, v] of Object.entries(upstreamRes.headers)) {
+      if (v === undefined) continue;
+      if (Array.isArray(v)) {
+        for (const item of v) {
+          rawHead += `${k}: ${item}\r\n`;
+        }
+      } else {
+        rawHead += `${k}: ${v}\r\n`;
+      }
+    }
+    rawHead += "\r\n";
+
+    clientSocket.write(rawHead);
+    if (upstreamHead && upstreamHead.length > 0) {
+      clientSocket.write(upstreamHead);
+    }
+    if (head && head.length > 0) {
+      upstreamSocket.write(head);
+    }
+
+    upstreamSocket.pipe(clientSocket);
+    clientSocket.pipe(upstreamSocket);
+
+    const cleanup = () => {
+      if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    };
+
+    upstreamSocket.on("error", cleanup);
+    clientSocket.on("error", cleanup);
+    upstreamSocket.on("close", () => {
+      if (!clientSocket.destroyed) clientSocket.end();
+    });
+    clientSocket.on("close", () => {
+      if (!upstreamSocket.destroyed) upstreamSocket.end();
+    });
+  });
+
+  upstreamReq.on("response", (upstreamRes) => {
+    clientSocket.write(
+      `HTTP/1.1 ${upstreamRes.statusCode || 502} ${
+        upstreamRes.statusMessage || "Bad Gateway"
+      }\r\nConnection: close\r\n\r\n`
+    );
+    clientSocket.destroy();
+  });
+
+  upstreamReq.on("error", (err) => {
+    console.error("[Proxy] WebSocket upgrade error:", err.message);
+    if (!clientSocket.destroyed) {
+      clientSocket.write(
+        "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"
+      );
+      clientSocket.destroy();
+    }
+  });
+
+  upstreamReq.end();
+});
+
+proxyServer.on("error", (err) => {
+  console.error("[Proxy] Server error:", err.message);
+  process.exit(1);
+});
+
+await new Promise((resolve, reject) => {
+  proxyServer.once("error", reject);
+  proxyServer.listen(PUBLIC_PORT, "0.0.0.0", () => {
+    proxyServer.off("error", reject);
+    console.log(
+      `Reverse proxy listening on 0.0.0.0:${PUBLIC_PORT}`
+    );
+    resolve();
+  });
+});
+
 for (const signal of ["SIGTERM", "SIGINT"]) {
-  process.on(signal, () => child.kill(signal));
+  process.on(signal, () => {
+    proxyServer.close(() => {});
+    child.kill(signal);
+  });
 }
 
 // ==================================================
-// 4. 等待 Baihu HTTP 服务
+// 5. 等待内部 Baihu HTTP 服务就绪
 // ==================================================
 
 console.log("Waiting for Baihu...");
@@ -166,7 +415,7 @@ for (let i = 0; i < 60; i++) {
 
   try {
     const res = await fetch(
-      `http://127.0.0.1:${PORT}/`,
+      `http://${INTERNAL_HOST}:${INTERNAL_PORT}/`,
       { redirect: "manual" }
     );
 
@@ -189,7 +438,7 @@ if (!up) {
 await sleep(2000);
 
 // ==================================================
-// 5. 提取初始管理员密码
+// 6. 提取初始管理员密码
 // ==================================================
 
 console.log("Extracting initial admin password...");
@@ -213,7 +462,7 @@ if (!defaultPassword) {
 } else {
   console.log("Initial admin password found.");
 
-  const base = `http://127.0.0.1:${PORT}`;
+  const base = `http://${INTERNAL_HOST}:${INTERNAL_PORT}`;
 
   const loginRes = await fetch(
     `${base}/api/v1/auth/login`,
@@ -265,9 +514,11 @@ if (!defaultPassword) {
 }
 
 // ==================================================
-// 6. 保持 Baihu 运行
+// 7. 保持运行
 // ==================================================
 
-console.log(`Baihu is listening on port ${PORT}`);
+console.log(
+  `Ready: public :${PUBLIC_PORT} -> internal ${INTERNAL_HOST}:${INTERNAL_PORT}`
+);
 
 await new Promise(() => {});
