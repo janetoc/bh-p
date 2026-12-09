@@ -1,9 +1,12 @@
-
 {
   "name": "baihu-panel-deploy",
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "start": "sh start.sh"
+    "build": "node scripts/fetch-binary.mjs",
+    "start": "node start.js"
+  },
+  "dependencies": {
+    "tar": "^7"
   }
 }
