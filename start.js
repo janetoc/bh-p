@@ -4,6 +4,7 @@ import {
   appendFile,
   readFile,
   writeFile,
+  mkdir,
 } from "node:fs/promises";
 import path from "node:path";
 
@@ -32,9 +33,9 @@ process.env.PATH = [
 ].filter(Boolean).join(":");
 
 process.env.SHELL = SHELL_BIN;
-
 process.env.HOME = ROOT_DIR;
 
+await mkdir(ROOT_DIR, { recursive: true });
 await writeFile(LOG_FILE, "");
 
 console.log("========== BAIHU ENVIRONMENT ==========");
@@ -66,7 +67,9 @@ function runProbe(command, args, label) {
     });
 
     proc.on("error", (err) => {
-      reject(new Error(`${label} spawn failed: ${err.message}`));
+      reject(
+        new Error(`${label} spawn failed: ${err.message}`)
+      );
     });
 
     proc.on("close", (code) => {
@@ -78,9 +81,11 @@ function runProbe(command, args, label) {
         );
       } else {
         console.log(`${label}: OK`);
+
         if (stdout.trim()) {
           console.log(stdout.trim().split("\n")[0]);
         }
+
         resolve();
       }
     });
@@ -133,6 +138,7 @@ for (const stream of [child.stdout, child.stderr]) {
 
 child.on("error", (err) => {
   console.error("Baihu spawn error:", err.message);
+  process.exit(1);
 });
 
 child.on("exit", (code) => {
