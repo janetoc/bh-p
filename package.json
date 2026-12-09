@@ -1,0 +1,9 @@
+
+{
+  "name": "baihu-panel-deploy",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "sh start.sh"
+  }
+}
